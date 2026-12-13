@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 from pathlib import Path, PureWindowsPath
 
 from .errors import CommandError
+
+if sys.version_info >= (3, 13):
+    from ntpath import isreserved as _is_reserved
+else:
+    def _is_reserved(part: str) -> bool:
+        return PureWindowsPath(part).is_reserved()
 
 
 def skill_root() -> Path:
@@ -14,15 +22,28 @@ def default_env_file() -> Path:
     return skill_root() / ".env"
 
 
+def is_output_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if sys.version_info >= (3, 12):
+        return path.is_junction()
+    if sys.platform == "win32":
+        try:
+            return getattr(path.lstat(), "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+        except FileNotFoundError:
+            return False
+    return False
+
+
 def resolve_output(path: Path, *, root: Path | None = None) -> Path:
     path = path.expanduser()
     windows = PureWindowsPath(str(path))
     components = windows.parts[1:] if windows.anchor else windows.parts
-    if any(":" in part or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved() for part in components):
+    if any(":" in part or part.endswith((" ", ".")) or _is_reserved(part) for part in components):
         raise CommandError("output path contains a reserved or ambiguous Windows component")
     # Reject links before resolving them, including dangling links and Windows junctions.
     for part in (path, *path.parents):
-        if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+        if is_output_link(part):
             raise CommandError(f"output path must not traverse a link: {part}")
     resolved = path.resolve()
     if root is not None and not resolved.is_relative_to(root.expanduser().resolve()):
@@ -43,7 +64,7 @@ def contained_output(root: Path, name: str) -> Path:
     windows = PureWindowsPath(name)
     if windows.drive or windows.root or ":" in name or ".." in windows.parts:
         raise CommandError("output filename must be relative and cannot contain parent traversal")
-    if any(part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved() for part in windows.parts):
+    if any(part.endswith((" ", ".")) or _is_reserved(part) for part in windows.parts):
         raise CommandError("output filename contains a reserved or ambiguous Windows component")
     return resolve_output(root / name, root=root)
 

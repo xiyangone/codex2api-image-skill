@@ -13,6 +13,8 @@ from .image_info import MAX_IMAGE_BYTES, detect_image_bytes, extension_for_kind
 from .paths import ensure_distinct_outputs, output_targets, resolve_output
 
 MAX_INPUT_BYTES = 20 * 1024 * 1024
+MAX_QUEUE_INPUT_BYTES = 32 * 1024 * 1024
+MAX_QUEUE_INPUT_PIXELS = 40_000_000
 
 
 def decode_base64(value: str) -> bytes:
@@ -35,7 +37,7 @@ def data_url_bytes(value: str) -> bytes | None:
     return decode_base64(body)
 
 
-def image_source_to_url(source: str) -> str:
+def _prepare_source(source: str, *, queued: bool) -> tuple[str, int]:
     value = source.strip()
     if not value:
         raise CommandError("image source is empty")
@@ -43,7 +45,7 @@ def image_source_to_url(source: str) -> str:
     if parsed.scheme in {"http", "https"}:
         if not parsed.hostname or parsed.username or parsed.password:
             raise CommandError("image URL must not contain credentials")
-        return value
+        return value, 0
     if parsed.scheme == "data":
         data = data_url_bytes(value)
         if data is None:
@@ -62,15 +64,29 @@ def image_source_to_url(source: str) -> str:
             raise CommandError(f"cannot read input image: {path}") from exc
     if len(data) > MAX_INPUT_BYTES:
         raise CommandError("input image exceeds 20 MiB")
-    kind, _, _ = detect_image_bytes(data)
+    kind, width, height = detect_image_bytes(data)
+    if queued and width * height > MAX_QUEUE_INPUT_PIXELS:
+        raise CommandError("job reference image exceeds 40 megapixels")
     mime = "image/jpeg" if kind == "jpeg" else f"image/{kind}"
-    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", len(data)
 
 
-def image_sources_to_urls(sources: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+def image_source_to_url(source: str) -> str:
+    return _prepare_source(source, queued=False)[0]
+
+
+def image_sources_to_urls(sources: list[str] | tuple[str, ...], *, queued: bool = False) -> tuple[str, ...]:
     if len(sources) > 16:
         raise CommandError("at most 16 input images are supported")
-    return tuple(image_source_to_url(source) for source in sources)
+    prepared: list[str] = []
+    total = 0
+    for source in sources:
+        url, size = _prepare_source(source, queued=queued)
+        total += size
+        if queued and total > MAX_QUEUE_INPUT_BYTES:
+            raise CommandError("job reference images exceed 32 MiB total")
+        prepared.append(url)
+    return tuple(prepared)
 
 
 def final_output_path(out: Path, kind: str) -> Path:

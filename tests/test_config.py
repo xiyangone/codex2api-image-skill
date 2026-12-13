@@ -1,11 +1,27 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from codex2api_image.config import ConfigError, load_config, parse_dotenv
+from codex2api_image.config import ConfigError, load_codex_local, load_config, parse_dotenv
 
 
 class ConfigTests(unittest.TestCase):
+    def test_local_provider_is_explicit_and_bound_to_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            path = Path(tmp) / "config.toml"
+            for url in ("http://127.0.0.1:8080/v1", "https://example.com/v1", "http://user@localhost/v1"):
+                path.write_text('model_provider="local"\n[model_providers.local]\n'
+                                f'base_url="{url}"\nexperimental_bearer_token="unit-only"\n', encoding="utf-8")
+                if url.startswith("http://127."):
+                    config = load_codex_local()
+                    self.assertEqual(config.base_url, url)
+                    self.assertNotIn("unit-only", repr(config))
+                else:
+                    with self.assertRaises(ConfigError) as cm:
+                        load_codex_local()
+                    self.assertNotIn("unit-only", str(cm.exception))
+
     def test_dedicated_env_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".env"

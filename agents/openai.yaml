@@ -1,4 +1,4 @@
 interface:
   display_name: "Codex2API Image"
-  short_description: "Generate, edit, and batch images through local codex2api with API-key auth."
-  default_prompt: "Use the local codex2api image API with API-key authentication to generate, edit, batch in parallel, verify, or download images."
+  short_description: "GPT Image 2.6 Sunburst max, smart routing and resumable codex2api jobs."
+  default_prompt: "Use $codex2api-image with automatic routing and GPT Image 2.6 Sunburst at max quality unless otherwise specified. Verify the saved image and report any differences."

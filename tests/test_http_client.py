@@ -55,6 +55,15 @@ class HTTPClientTests(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(NoRedirect().redirect_request(Request("https://one.test"), None, 302, "Found", {}, "https://two.test"))
 
+    def test_health_is_public_and_ack_accepts_no_content(self):
+        ack = Response(b"")
+        ack.status = 204
+        with patch.object(self.client, "_open", side_effect=[Response(b'{"status":"ok"}'), ack]) as opened:
+            self.assertTrue(self.client.health(5))
+            self.assertEqual(opened.call_args.args[0].full_url, "http://127.0.0.1:8080/health")
+            self.assertIsNone(opened.call_args.args[0].get_header("Authorization"))
+            self.assertEqual(self.client.request_json("POST", "/images/jobs/7/ack"), {})
+
     def test_non_http_asset_schemes_fail(self):
         for url in ("file:///secret", "ftp://example.test/image", "//example.test/image", "https://user:secret@example.test/image"):
             with self.subTest(url=url), self.assertRaises(CommandError):

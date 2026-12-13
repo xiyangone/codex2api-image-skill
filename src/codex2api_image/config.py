@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,24 @@ class RuntimeConfig:
     base_url: str
     api_key: str = field(repr=False)
     env_file: Path | None = None
+
+
+def load_codex_local() -> RuntimeConfig:
+    """Explicit opt-in: use one active loopback provider, never mix sources."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8-sig"))
+        provider = config["model_providers"][config["model_provider"]]
+        url = provider["base_url"].strip().rstrip("/")
+        token = provider["experimental_bearer_token"].strip()
+        parts = urlsplit(url)
+        if (parts.scheme not in {"http", "https"} or parts.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or parts.path != "/v1" or parts.query or parts.fragment or parts.username is not None
+                or parts.port == 0 or not token):
+            raise ValueError
+    except (AttributeError, OSError, KeyError, TypeError, ValueError):
+        raise ConfigError("--codex-local requires an active loopback /v1 provider with a dedicated token") from None
+    return RuntimeConfig(url, token)
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:

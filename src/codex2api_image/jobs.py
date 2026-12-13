@@ -96,11 +96,12 @@ def job_failure(client: Codex2APIClient, job: dict[str, Any]) -> CommandError:
 
 def get_job(
     client: Codex2APIClient, job_id: int, timeout: float, include_cache: bool = False, *,
+    compact: bool = False,
     auto_retry: bool = False, max_attempts: int = 3,
     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     validate_job_id(job_id)
-    suffix = "?include_cache=1" if include_cache else ""
+    suffix = "/result" if compact else ("?include_cache=1" if include_cache else "")
     route = f"/images/jobs/{job_id}{suffix}"
     try:
         response, _ = client.request_with_retry("GET", route, timeout=timeout, auto_retry=auto_retry,
@@ -116,10 +117,42 @@ def get_job(
         raise
 
 
+def get_job_results(client: Codex2APIClient, ids: list[int], timeout: float) -> dict[str, Any]:
+    """One metadata-only batch lookup. Do not expose signed URLs or assume n=1."""
+    if not 1 <= len(ids) <= 500:
+        raise CommandError("job results requires 1 to 500 IDs")
+    unique = list(dict.fromkeys(validate_job_id(value) for value in ids))
+    if any(value > 2**63 - 1 for value in unique):
+        raise CommandError("job ID exceeds signed 64-bit range")
+    response = client.request_json("POST", "/images/jobs/results", {"ids": unique}, timeout)
+    jobs, missing = response.get("jobs"), response.get("missing_ids", [])
+    if not isinstance(jobs, list) or not isinstance(missing, list) or any(type(x) is not int for x in missing):
+        raise CommandError("invalid job results response", error_kind="invalid_response")
+    snapshots: dict[int, dict[str, Any]] = {}
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise CommandError("invalid result item", error_kind="invalid_response")
+        item = job_snapshot(job)
+        if item["job_id"] in snapshots:
+            raise CommandError("duplicate result ID", error_kind="invalid_response")
+        if "requested_outputs" not in job:
+            item["requested_outputs"] = None
+        item["warning"] = client.redact(str(job.get("warning") or ""))
+        if item["status"] in FAILED_JOB_STATUSES:
+            item["error_message"] = client.redact(str(job.get("error_message") or item["status"]))
+        snapshots[item["job_id"]] = item
+    if (set(snapshots) | set(missing) != set(unique) or set(snapshots).intersection(missing)
+            or len(set(missing)) != len(missing)):
+        raise CommandError("mismatched result IDs", error_kind="invalid_response")
+    ok = not missing and all(not s["warning"] and s["status"] not in FAILED_JOB_STATUSES for s in snapshots.values())
+    return {"ok": ok, "jobs": [snapshots[i] for i in unique if i in snapshots], "missing_ids": missing}
+
+
 def wait_job(
     client: Codex2APIClient, job_id: int, timeout: float, poll_interval: float, *,
     queue_timeout: float = DEFAULT_QUEUE_TIMEOUT, execution_timeout: float | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    requested_n: int | None = None,
     auto_retry: bool = False, max_attempts: int = 3,
     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -142,14 +175,27 @@ def wait_job(
                                details={**last, "phase": phase, "last_status": last["status"],
                                         "next_command": f"job wait {job_id}", "server_task_cancelled": False})
         try:
-            job = get_job(client, job_id, min(30.0, timeout, remaining), auto_retry=auto_retry,
-                          max_attempts=max_attempts, clock=clock, sleep=sleep)
+            # Resuming by ID needs an initial count for the per-output time budget.
+            compact = requested_n is not None
+            job = get_job(client, job_id, min(30.0, timeout, remaining), compact=compact,
+                          auto_retry=auto_retry, max_attempts=max_attempts, clock=clock, sleep=sleep)
+            if compact and "requested_outputs" not in job:
+                if job_snapshot(job)["terminal"]:
+                    # /result omits quality, requested size, full error and counts.
+                    detail_budget = min(30.0, timeout, deadline - clock())
+                    if detail_budget <= 0:
+                        raise CommandError("job detail deadline exceeded", job_id=job_id, error_kind="job_timeout")
+                    job = get_job(client, job_id, detail_budget, auto_retry=auto_retry,
+                                  max_attempts=max_attempts, clock=clock, sleep=sleep)
+                else:
+                    job = {**job, "requested_outputs": requested_n}
         except CommandError as error:
             error.details.setdefault("phase", phase)
             error.details.setdefault("last_status", last["status"])
             error.details.setdefault("next_command", f"job wait {job_id}")
             raise
         last = job_snapshot(job)
+        requested_n = last["requested_outputs"]
         status = last["status"]
         # Start only once: progress updates and stale queued snapshots never
         # extend the execution budget. Resuming wait creates a new local budget.
@@ -172,6 +218,7 @@ def wait_job(
 
 def save_job_assets(
     client: Codex2APIClient, job: dict[str, Any], out: Path | None, out_dir: Path | None, timeout: float, *,
+    delivery: str = "assets",
     request_timeout: float | None = None, clock: Callable[[], float] = time.monotonic,
 ) -> list[Path]:
     validate_timeout(timeout, "download timeout")
@@ -203,6 +250,26 @@ def save_job_assets(
         return min(remaining, request_timeout) if request_timeout is not None else remaining
 
     try:
+        if delivery == "output":
+            # Do not let a streamed response consume an asset before the local save succeeds.
+            if any(asset.get("delete_after_read") for asset in assets) or job_params(job).get("storage_mode") == "delete_after_read":
+                raise CommandError("delete_after_read needs asset delivery; use --ack only after verifying the job")
+            job_id = validate_job_id(job.get("id"))
+            payload = client.request_json("GET", f"/images/jobs/{job_id}/output", timeout=remaining_time())
+            rows = payload.get("data")
+            if (type(payload.get("job_id")) is not int or payload["job_id"] != job_id
+                    or not isinstance(rows, list) or len(rows) != len(assets)):
+                raise CommandError("invalid job output response", error_kind="invalid_response")
+            by_id: dict[int, str] = {}
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get("id")) is not int
+                        or not isinstance(row.get("b64_json"), str) or not row["b64_json"]):
+                    raise CommandError("invalid job output item", error_kind="invalid_response")
+                by_id[row["id"]] = row["b64_json"]
+            if (any(type(asset.get("id")) is not int for asset in assets)
+                    or len(by_id) != len(assets) or set(by_id) != {asset["id"] for asset in assets}):
+                raise CommandError("job output IDs do not match assets", error_kind="invalid_response")
+            assets = [{**asset, "cache_b64_json": by_id[asset["id"]]} for asset in assets]
         for asset, target in zip(assets, targets):
             remaining = remaining_time()
             cached = asset.get("cache_b64_json")

@@ -1,16 +1,16 @@
 ---
 name: codex2api-image
-description: Generate, edit, batch, download and verify raster images through the user's local codex2api API, including GPT Image 2 and GPT Image 2.5. Use for explicit codex2api workflows rather than Codex native image generation.
+description: Generate, edit, batch, resume and verify images through the user's codex2api gateway. Use for codex2api workflows and explicit GPT Image 2.6 Sunburst model control, including high-detail portraits (max), exact canvases and existing jobs.
 ---
 
 # Codex2API Image
 
-通过本机 codex2api 的 API Key 接口处理图片。CLI 版本 `0.4.0`，接口基线为 [codex2api v2.9.5](https://github.com/james-6-23/codex2api/releases/tag/v2.9.5)，并已核对 2026-09-11 本地图片任务队列扩展。运行中的 exe、模型目录和账号权限仍需分别核对，不把源码版本当作服务可用性证明。
+通过 codex2api 的 API Key 接口处理图片。CLI `0.5.0`，按 [codex2api v3.2.9](https://github.com/james-6-23/codex2api/releases/tag/v3.2.9) 及其图片队列扩展核对。只用 Skill + CLI；不需要 MCP Server。
 
 ## 必守边界
 
 - 不改用 Codex 原生 imagegen；不管理账号、修改后台设置或部署服务。
-- 默认 API 基址 `http://127.0.0.1:8080/v1`，默认读取 skill 的 `.env`。只使用 `CODEX2API_*` 配置，不读取通用 `OPENAI_*` 作为后备；不得回显密钥。
+- 默认服务 `http://127.0.0.1:8080/v1`。用 `CODEX2API_*` 进程变量或专用 `.env`。已授权复用当前 Codex 本机网关时，可显式使用 `--codex-local`，从活动回环提供商成对读取地址和凭据，不落盘、不回显、不混用 `OPENAI_*`。
 - 默认原样发送提示词。`--clean-background` 和 `--auto-retry` 均须用户明确要求；重试不改提示词、模型、质量或格式。
 - 不请求透明背景；“无背景”按干净纯色背景处理。Pillow 只用于解码校验，不在本 skill 内修图、扩图、缩放或重新编码。
 - 只保存到新文件；不得覆盖已有产物或逃出指定输出目录。批量输入、代码、脚本和依赖变更仍遵守用户的跨文件确认规则。
@@ -19,31 +19,35 @@ description: Generate, edit, batch, download and verify raster images through th
 
 | 需求 | 命令 | 关键约束 |
 |---|---|---|
-| 单任务文生图 / 参考图编辑 | `generate` / `edit` | 默认路径；同步 GPT Image 2 系列尺寸须为 16 的倍数 |
+| 常规文生图 / 编辑 | `auto` / `auto --image FILE` | 首选；单张默认 Images，有参考图自动选 edits；服务端决定是否原生 |
+| 明确选择端点 | `--route auto\|images\|job` | 不切换后台设置。`generate/edit` 仍默认同步，`job` 子命令固定异步 |
 | 精确画布，例如 1920×1080 | `job run --size 1920x1080` | 保留目标尺寸，服务端处理上游尺寸适配；不在客户端向下取整 |
-| 一个任务生成 1–4 张 | `job run --n N` | 同步接口不支持 `n>1`，不能静默忽略 |
+| 一个任务多张、2K/4K 别名、超分或存储策略 | `auto` 或 `job run` | 每任务 1–4 张，走队列；不静默更换模型 |
 | 多个独立任务 | `batch` | 先整批预检，再执行；默认并发 2，账号较少时使用 1–2 |
-| 已提交任务的一次状态查询 | `job status ID` | 只读状态和进度，不等待、不下载、不输出原始参数 |
+| 单次状态 / 批量结果 | `job status ID` / `job results ID ...` | 只读，批量最多 500 个 ID，不取回输入图或输出文件 |
 | 继续等待已提交任务 | `job wait ID` | 使用创建时的同一 API Key；成功后下载，不重新提交 |
 | 取回已结束任务的已有图片 | `job download ID` | 不等待、不生成；失败或取消任务的图片仅作为恢复结果 |
 | 签名资源下载 / 本地检查 | `asset save` / `info` | 不向资源 URL 发送 API Key；完整解码校验后报告实际尺寸 |
 
-首次使用或运行端更新后，检查 `/health` 与 `models`。目录按当前 API Key 可见的账号、分组和模型策略筛选；没有图片模型时先报告该范围内不可见，不能据此判定源码缺少适配。目录可读或列出模型都不证明账号能出图。没有账号时仅做 dry-run 和离线测试，不自动发起生图探测。
+首次使用或网关更新后先执行 `doctor` 和 `models --details`。健康、鉴权、目录可见性和实际出图能力分别报告。`images_mode_assumption` 是客户端参数校验配置，不是后台开关的探测结果。没有明确授权不以真实出图试探能力。
 
 ## 模型与尺寸
 
-- 默认仍是 `gpt-image-2`；按用户指定使用 `gpt-image-2.5-flare` 或 `gpt-image-2.5-sunburst`，支持日期快照及 `-2k/-4k` 档位别名。
-- `xhigh/max` 用于 Image 2.5；旧 Image 2 不会被客户端静默降档。
+- 默认 `gpt-image-2.6-sunburst` + `max`。优先保留人物细节，不自动切换到 Flare、无后缀型号或较低质量。用户显式指定其他型号、质量、比例或尺寸时按要求执行。质量不是分辨率，不将 `max` 自动解释成 4K。
+- 2.5 Flare/Sunburst 和 2.6、2.6 Flare/Sunburst 支持 `auto/low/medium/high/xhigh/max`。旧版 `gpt-image-2` 需显式指定 `--quality high` 或其他受支持档位，不自动降级。
 - `--model` 是图像模型；文本驱动由服务端配置，本 skill 不修改该全局设置。
-- 同步尺寸不合法时直接报错。需要非 16 倍数的准确画布时改用 job；最终必须核对保存文件的物理尺寸。
+- `auto` 加显式 `--size WIDTHxHEIGHT` 走 Job 保证画布。原生同步使用基础模型及合法像素值，不用 `-2k/-4k` 或 URL 返回。只有确认服务端使用桥接时才以 `--images-mode bridge` 校验。
 
 ## 最短流程
 
 ```powershell
-Set-Location 'C:\Users\21218\.codex\skills\codex2api-image'
-uv run --locked codex2api-image models
-uv run --locked codex2api-image generate --prompt 'A small orange cat' --model gpt-image-2.5-flare --quality high --out 'G:\images\cat-new.png'
-uv run --locked codex2api-image info 'G:\images\cat-new.png'
+$skill = Join-Path $HOME ".codex/skills/codex2api-image"
+$output = Join-Path (Get-Location) "portrait-new.png"
+Set-Location -LiteralPath $skill
+uv run --locked codex2api-image doctor
+uv run --locked codex2api-image models --details
+uv run --locked codex2api-image auto --prompt 'A studio portrait in soft daylight' --out $output --dry-run
+# 检查预演的模型、质量、请求路径和输出路径；正式生成时去掉 --dry-run。
 ```
 
 先核对参数时加 `--dry-run`：它不读取认证配置、不联网、不写图片。编辑预演只输出参考图占位符。生成 / 编辑 / job / batch 的详细示例见 [命令说明](references/commands.md)。
@@ -54,9 +58,9 @@ uv run --locked codex2api-image info 'G:\images\cat-new.png'
 - Job 的请求、排队、执行和下载预算独立。默认排队 900 秒、执行每张 900 秒、整组下载 900 秒；执行从首次观察到 running 开始计时。`--queue-timeout`、`--execution-timeout`、`--download-timeout` 可调整，超时或中断等待不取消服务端任务。
 - 等待时仅在状态或数量变化后向 stderr 输出 JSON 行进度，stdout 保留最终 JSON；`--no-progress` 可关闭进度。`job status` 返回 0 只代表本次查询正常，必须结合 status/terminal 判断是否已完成。
 - 已取得 job ID 后只处理原任务。等待失败用 `job status/wait` 续查；下载失败或失败/取消任务已有图片时用 `job download`，不重新生成。公开 `/v1` 接口尚无取消路由，不借用后台管理接口。
-- 保存后输出 `saved[]`、每张图的格式 / 宽高 / 字节数、请求模型和数量；`info` 使用相同完整解码检查。随后目视验收内容。
+- 保存后核对 `images[]` 的尺寸和格式、`observations[]` 的记录质量、`differences` 中的差异。`null` 表示未报告；`requested_model`、`sent_model`、`response_model`、`driver_model` 及 `observations[].image_model` 不可混用。`ok` 只表示命令是否成功。`quality_status` 为 `mismatch` 时必须明确告知请求和返回质量不一致；`unreported` 时不可声称质量达标，不自动重生成。随后目视验收内容。
 - 部分成功、服务端警告或 job 精确尺寸不符均保留已保存文件并返回非零退出码。失败/取消任务即使已恢复图片也保持 `ok=false` 和原失败状态，不能报告“全部完成”。
-- 错误报告保留路由、HTTP 状态、错误类型、脱敏响应体、重试记录和已保存路径。不得把账号、限流、文本驱动问题当成提示词问题。
+- 默认不删除服务端图片。仅明确授权消费 `delete_after_read` 结果时才用 `job download --ack`。保留脱敏错误、任务 ID 和已保存路径，不将认证和限流问题归因于提示词。
 
 ## 按需参考
 

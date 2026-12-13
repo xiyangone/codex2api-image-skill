@@ -113,7 +113,8 @@ class Codex2APIClient:
                 content_type = response.headers.get("Content-Type", "")
                 status = response.status
         except HTTPError as exc:
-            raise self._http_error(exc, route) from exc
+            with exc:
+                raise self._http_error(exc, route) from exc
         except (URLError, TimeoutError, OSError, HTTPException) as exc:
             raise CommandError("request transport failed", route=route, error_kind="transport_error",
                                body=str(exc), outcome_unknown=request.method != "GET", secrets=(self.config.api_key,)) from exc
@@ -121,6 +122,16 @@ class Codex2APIClient:
             raise CommandError("response exceeds the client size limit", route=route, error_kind="response_too_large",
                                outcome_unknown=request.method != "GET")
         return data, content_type, status
+
+    def health(self, timeout: float) -> bool:
+        """The health probe is public and must never carry the API key."""
+        request = Request(self.service_url("/health"), headers={"Accept": "application/json"})
+        raw, _, status = self._read(request, "/health", timeout, MAX_ERROR_BYTES)
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise CommandError("invalid health response", error_kind="invalid_response") from exc
+        return status == 200 and isinstance(body, dict) and body.get("status") == "ok"
 
     def request_json(self, method: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 300) -> dict[str, Any]:
         method = method.upper()
@@ -131,6 +142,8 @@ class Codex2APIClient:
         if data is not None:
             request.add_header("Content-Type", "application/json")
         raw, _, status = self._read(request, path, timeout, MAX_JSON_BYTES)
+        if status == 204 and method == "POST" and path.endswith("/ack") and not raw:
+            return {}
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeError) as exc:

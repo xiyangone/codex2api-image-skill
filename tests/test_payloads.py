@@ -14,8 +14,40 @@ class PayloadTests(unittest.TestCase):
                     self.assertEqual(payload["model"], model)
                     self.assertEqual(payload["quality"], quality)
 
-    def test_default_image_model_stays_image_2(self):
-        self.assertEqual(generation_payload("cat", ImageOptions())["model"], "gpt-image-2")
+    def test_default_is_sunburst_max_and_explicit_overrides_win(self):
+        for options, expected in ((ImageOptions(), ("gpt-image-2.6-sunburst", "max")),
+                                  (ImageOptions(model="gpt-image-2.6"), ("gpt-image-2.6", "max")),
+                                  (ImageOptions(model="gpt-image-2", quality="medium"), ("gpt-image-2", "medium"))):
+            for payload in (generation_payload("cat", options), edit_payload("cat", ("image",), options),
+                            job_payload("cat", (), options)):
+                self.assertEqual((payload["model"], payload["quality"]), expected)
+
+    def test_extended_quality_matrix_and_invalid_prefixes(self):
+        for base in ("gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"):
+            for snapshot in ("", "-2026-11-09"):
+                for tier in ("", "-2k", "-4k"):
+                    for level in ("low", "medium", "high", "xhigh", "max", "auto"):
+                        options = ImageOptions(model=base + snapshot + tier, quality=level)
+                        payload = job_payload("cat", (), options)
+                        self.assertEqual(payload["model"], options.model)
+                        self.assertEqual(payload.get("quality", "auto"), level)
+        for model in ("gpt-image-2.50", "gpt-image-2.6-unknown", "gpt-image-2.60-flare", "wrong"):
+            with self.assertRaises(CommandError):
+                job_payload("cat", (), ImageOptions(model=model))
+
+    def test_job_storage_and_no_upscale(self):
+        payload = job_payload("photo", (), ImageOptions(storage_mode="temporary", retention_seconds=120, upscale="none"))
+        self.assertEqual(payload["retention_seconds"], 120)
+        self.assertEqual(payload["storage_mode"], "temporary")
+        self.assertEqual(payload["upscale"], "none")
+        self.assertNotIn("storage_mode", job_payload("photo", (), ImageOptions()))
+        for options in (ImageOptions(storage_mode="legacy", retention_seconds=60),
+                        ImageOptions(storage_mode="temporary", retention_seconds=59),
+                        ImageOptions(storage_mode="delete_after_read", retention_seconds=31_536_001)):
+            with self.assertRaises(CommandError):
+                job_payload("cat", (), options)
+        with self.assertRaises(CommandError):
+            generation_payload("cat", ImageOptions(storage_mode="temporary"))
 
     def test_legacy_model_does_not_silently_downgrade_quality(self):
         for model in ("gpt-image-2", "gpt-image-2-4k"):

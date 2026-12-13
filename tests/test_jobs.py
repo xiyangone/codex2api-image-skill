@@ -11,7 +11,7 @@ from PIL import Image
 from codex2api_image.config import RuntimeConfig
 from codex2api_image.errors import CommandError
 from codex2api_image.http_client import Codex2APIClient
-from codex2api_image.jobs import get_job, job_snapshot, response_job_id, save_job_assets, wait_job
+from codex2api_image.jobs import get_job, get_job_results, job_snapshot, response_job_id, save_job_assets, wait_job
 
 
 class Clock:
@@ -99,12 +99,14 @@ class JobTests(unittest.TestCase):
     def test_queue_and_execution_have_independent_budgets(self):
         clock = Clock()
         replies = [{"job": {"id": 7, "status": status}} for status in
-                   ("queued", "queued", "running", "running", "succeeded")]
+                   ("queued", "queued", "running", "running", "succeeded", "succeeded")]
         with patch.object(self.client, "request_json", side_effect=replies) as request:
             job = wait_job(self.client, 7, 0.05, 0.4, queue_timeout=1, execution_timeout=1,
                            clock=clock, sleep=clock.sleep)
         self.assertEqual(job["status"], "succeeded")
         self.assertAlmostEqual(clock.now, 1.6)
+        self.assertEqual([call.args[1] for call in request.call_args_list],
+                         ["/images/jobs/7"] + ["/images/jobs/7/result"] * 4 + ["/images/jobs/7"])
         self.assertTrue(all(0 < call.kwargs["timeout"] <= 0.05 + 1e-9 for call in request.call_args_list))
 
     def test_queue_timeout_preserves_progress_and_resume_instruction(self):
@@ -118,6 +120,45 @@ class JobTests(unittest.TestCase):
         self.assertFalse(error["server_task_cancelled"])
         self.assertEqual(error["next_command"], "job wait 7")
         self.assertTrue(all(call.args[0] == "GET" for call in request.call_args_list))
+
+    def test_compact_job_retains_count_then_gets_final_metadata(self):
+        clock = Clock()
+        updates = []
+        replies = [{"job": {"id": 7, "status": "running", "assets": []}},
+                   {"job": {"id": 7, "status": "succeeded", "assets": [{}, {}]}},
+                   {"job": {"id": 7, "status": "succeeded", "requested_outputs": 2,
+                            "assets": [{"quality": "medium"}, {"quality": "max"}]}}]
+        with patch.object(self.client, "request_json", side_effect=replies) as request:
+            result = wait_job(self.client, 7, 1, 0.1, requested_n=2, on_progress=updates.append,
+                              clock=clock, sleep=clock.sleep)
+        self.assertEqual([call.args[1] for call in request.call_args_list],
+                         ["/images/jobs/7/result", "/images/jobs/7/result", "/images/jobs/7"])
+        self.assertEqual([s["requested_outputs"] for s in updates], [2, 2])
+        self.assertEqual(result["assets"][0]["quality"], "medium")
+
+    def test_compact_failure_reads_full_error_and_never_reposts(self):
+        replies = [{"job": {"id": 7, "status": "failed"}},
+                   {"job": {"id": 7, "status": "failed", "status_code": 403, "error_kind": "denied"}}]
+        with patch.object(self.client, "request_json", side_effect=replies) as req, self.assertRaises(CommandError) as cm:
+            wait_job(self.client, 7, 1, 0.1, requested_n=1)
+        self.assertEqual(cm.exception.status_code, 403)
+        self.assertEqual([c.args[0] for c in req.call_args_list], ["GET", "GET"])
+
+    def test_results_preserve_order_hide_signed_urls_and_validate_ids(self):
+        reply = {"jobs": [{"id": 7, "status": "queued"}, {"id": 8, "status": "succeeded",
+                            "assets": [{"proxy_url": "private-url"}]}], "missing_ids": [10]}
+        with patch.object(self.client, "request_json", return_value=reply) as req:
+            data = get_job_results(self.client, [8, 7, 8, 10], 1)
+            self.assertEqual(req.call_args.args[:3], ("POST", "/images/jobs/results", {"ids": [8, 7, 10]}))
+            self.assertFalse(data["ok"])
+            self.assertEqual([j["job_id"] for j in data["jobs"]], [8, 7])
+            self.assertIsNone(data["jobs"][0]["requested_outputs"])
+            self.assertNotIn("private-url", str(data))
+            with self.assertRaises(CommandError):
+                get_job_results(self.client, [11], 1)
+        for ids in ([], [1] * 501, [0], [2**63]):
+            with self.assertRaises(CommandError):
+                get_job_results(self.client, ids, 1)
 
     def test_execution_budget_scales_with_server_requested_count(self):
         clock = Clock()

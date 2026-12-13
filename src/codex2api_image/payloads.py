@@ -9,13 +9,31 @@ from .errors import CommandError
 MAX_IMAGE_INPUTS = 16
 MAX_IMAGE_PIXELS = 8_294_400
 SIZE_RE = re.compile(r"^(\d+)x(\d+)$", re.IGNORECASE)
+BASE_QUALITIES = ("auto", "low", "medium", "high")
+EXTENDED_QUALITIES = ("xhigh", "max")
+TIER_RE = re.compile(r"-(2k|4k)$", re.IGNORECASE)
+IMAGE_2_RE = re.compile(
+    r"gpt-image-2(?P<extended>\.5-(?:flare|sunburst)|\.6(?:-(?:flare|sunburst))?)?"
+    r"(?:-\d{4}-\d{2}-\d{2})?(?:-2k|-4k)?", re.IGNORECASE,
+)
+
+
+def model_capabilities(model: str) -> dict[str, Any]:
+    match = IMAGE_2_RE.fullmatch(model)
+    tier = TIER_RE.search(model)
+    qualities = BASE_QUALITIES
+    if match and match["extended"]:
+        qualities += EXTENDED_QUALITIES
+    return {"id": model, "tier": tier[1].lower() if tier else "base",
+            "qualities": list(qualities) if match else None,
+            "gateway_alias": bool(tier) and model.lower().startswith("gpt-image-")}
 
 
 @dataclass(frozen=True)
 class ImageOptions:
-    model: str = "gpt-image-2"
+    model: str = "gpt-image-2.6-sunburst"
     size: str = "auto"
-    quality: str = "auto"
+    quality: str = "max"
     output_format: str = "png"
     response_format: str = "b64_json"
     background: str = "auto"
@@ -26,6 +44,32 @@ class ImageOptions:
     upscale: str = ""
     strict_size: bool | None = None
     upscale_fit: str = ""
+    storage_mode: str = ""
+    retention_seconds: int | None = None
+
+
+def select_route(options: ImageOptions, route: str, *, edit: bool, images_mode: str) -> tuple[str, str]:
+    """Choose once, without probing by submitting a billable request."""
+    if route not in ("auto", "images", "job") or images_mode not in ("native", "bridge"):
+        raise CommandError("invalid route or images mode")
+    if route == "job":
+        return "job", "explicit job"
+    alias = model_capabilities(options.model)["gateway_alias"]
+    if route == "auto":
+        if options.n != 1:
+            return "job", "multiple outputs"
+        if options.storage_mode or options.retention_seconds is not None:
+            return "job", "job storage policy"
+        if options.upscale or options.upscale_fit or alias:
+            return "job", "resolution tier or upscale"
+        if options.strict_size is not None or options.size != "auto":
+            return "job", "explicit canvas or sizing policy"
+        if options.style:
+            return "job", "job style"
+    if images_mode == "native" and options.model.lower().startswith("gpt-image-"):
+        if alias or options.response_format == "url":
+            raise CommandError("native Images needs a base model and b64_json; use job for tier aliases")
+    return ("edit" if edit else "generate"), ("explicit images" if route == "images" else "single image")
 
 
 def parse_size(size: str) -> tuple[int, int] | None:
@@ -40,11 +84,15 @@ def parse_size(size: str) -> tuple[int, int] | None:
 def validate_options(options: ImageOptions, mode: str) -> None:
     if not options.model.strip() or any(char.isspace() for char in options.model):
         raise CommandError("model must be a non-empty model ID without whitespace")
-    allowed_quality = {"auto", "low", "medium", "high", "xhigh", "max"}
-    if options.quality not in allowed_quality:
+    model = options.model.lower()
+    if mode == "job" and not model.startswith("gpt-image-"):
+        raise CommandError("jobs require a gpt-image-* model; other names may be silently remapped")
+    if model.startswith(("gpt-image-2.5", "gpt-image-2.6")) and not IMAGE_2_RE.fullmatch(model):
+        raise CommandError("unrecognized Image 2.5/2.6 model or snapshot; check models --details")
+    if options.quality not in BASE_QUALITIES + EXTENDED_QUALITIES:
         raise CommandError("unsupported quality value")
-    if options.model.lower().startswith("gpt-image-2") and not options.model.lower().startswith("gpt-image-2.5") and options.quality in {"xhigh", "max"}:
-        raise CommandError("xhigh/max require GPT Image 2.5; quality will not be silently downgraded")
+    if options.quality in EXTENDED_QUALITIES and options.quality not in (model_capabilities(model)["qualities"] or ()):
+        raise CommandError("xhigh/max require a supported GPT Image 2.5 or 2.6 model; no downgrade")
     if options.output_format not in {"png", "jpeg", "webp"}:
         raise CommandError("output_format must be png, jpeg or webp")
     if options.response_format not in {"b64_json", "url"}:
@@ -61,15 +109,24 @@ def validate_options(options: ImageOptions, mode: str) -> None:
         raise CommandError("output_compression applies only to jpeg/webp")
     if options.strict_size is not None and type(options.strict_size) is not bool:
         raise CommandError("strict_size must be a boolean")
-    if options.upscale not in {"", "2k", "4k"} or options.upscale_fit not in {"", "pad", "cover"}:
+    if options.upscale not in {"", "2k", "4k", "none", "off"} or options.upscale_fit not in {"", "pad", "cover"}:
         raise CommandError("invalid upscale or upscale_fit value")
     size = parse_size(options.size)
     if mode == "job":
+        if options.storage_mode not in {"", "legacy", "temporary", "delete_after_read"}:
+            raise CommandError("invalid job storage_mode")
+        if options.retention_seconds is not None:
+            if options.storage_mode not in {"temporary", "delete_after_read"}:
+                raise CommandError("retention_seconds requires temporary or delete_after_read storage")
+            if type(options.retention_seconds) is not int or not 60 <= options.retention_seconds <= 31_536_000:
+                raise CommandError("retention_seconds must be an integer from 60 to 31536000")
         if options.response_format != "b64_json" or options.moderation or options.output_compression is not None:
             raise CommandError("job does not accept response_format=url, moderation or output_compression")
         if size and options.strict_size is not False:
             size = tuple(((value + 15) // 16) * 16 for value in size)
     else:
+        if options.storage_mode or options.retention_seconds is not None:
+            raise CommandError("storage options require job mode")
         if options.n != 1:
             raise CommandError("synchronous n>1 is not supported by codex2api; use batch or job")
         if options.upscale or options.strict_size is not None or options.upscale_fit:
@@ -149,12 +206,14 @@ def job_payload(prompt: str, input_images: tuple[str, ...], options: ImageOption
     if len(input_images) > MAX_IMAGE_INPUTS:
         raise CommandError("job accepts at most 16 input images")
     payload: dict[str, Any] = {"model": options.model, "prompt": prompt, "n": options.n}
-    for key in ("size", "quality", "output_format", "background", "style", "upscale", "upscale_fit"):
+    for key in ("size", "quality", "output_format", "background", "style", "upscale", "upscale_fit", "storage_mode"):
         value = getattr(options, key)
         if value and value != "auto":
             payload[key] = value
     if options.strict_size is not None:
         payload["strict_size"] = options.strict_size
+    if options.retention_seconds is not None:
+        payload["retention_seconds"] = options.retention_seconds
     if input_images:
         payload["input_images"] = list(input_images)
     if manifest is not None:

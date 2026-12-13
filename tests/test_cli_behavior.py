@@ -49,6 +49,139 @@ class CLIBehaviorTests(unittest.TestCase):
             self.assertEqual(json.loads(stdout)["payload"]["prompt"], "  cat\n")
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_auto_routes_and_explicit_overrides_before_authentication(self):
+        ref = "data:image/png;base64," + encoded_image()
+        cases = [
+            ([], "generate"), (["--image", ref], "edit"), (["--size", "1600x800"], "job"),
+            (["--image", ref, "--size", "1920x1080"], "job"), (["--route", "job"], "job"),
+            (["--n", "4"], "job"), (["--upscale", "none"], "job"),
+            (["--model", "gpt-image-2.6-flare-2k"], "job"),
+            (["--storage-mode", "temporary", "--retention-seconds", "3600"], "job"),
+            (["--size", "1600x800", "--route", "images"], "generate"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args") as connect:
+            cmd = ["auto", "--prompt", "photo", "--out", str(Path(tmp) / "photo.png"), "--dry-run"]
+            for flags, mode in cases:
+                with self.subTest(flags=flags):
+                    code, out, stderr = invoke(cmd + flags)
+                    self.assertEqual((code, stderr), (0, ""))
+                    plan = json.loads(out)
+                    self.assertEqual(plan["mode"], mode)
+                    self.assertTrue(plan["route_reason"])
+                    self.assertEqual(plan["payload"]["quality"], "max")
+                    if "--model" not in flags:
+                        self.assertEqual(plan["payload"]["model"], "gpt-image-2.6-sunburst")
+                    self.assertNotIn("base64", out)
+            for flags in (["--response-format", "url"], ["--model", "gpt-image-2.6-2k"], ["--n", "3"]):
+                self.assertEqual(invoke(cmd + ["--route", "images", *flags])[0], 1)
+            self.assertEqual(invoke(cmd + ["--images-mode", "bridge", "--route", "images",
+                                           "--response-format", "url"])[0], 0)
+            connect.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_batch_auto_and_independent_overrides(self):
+        rows = [{"prompt": "a", "out": "a.png"}, {"prompt": "b", "n": 2, "out": "b.png"},
+                {"prompt": "c", "quality": "medium", "out": "c.png"}]
+        with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.read_jobs", return_value=rows):
+            code, out, _ = invoke(["batch", "--input", "offline.json", "--out-dir", tmp, "--dry-run"])
+            self.assertEqual(code, 0)
+            jobs = json.loads(out)["jobs"]
+            self.assertEqual([p["mode"] for p in jobs], ["generate", "job", "generate"])
+            self.assertEqual({p["payload"]["model"] for p in jobs}, {"gpt-image-2.6-sunburst"})
+            self.assertEqual([p["payload"]["quality"] for p in jobs], ["max", "max", "medium"])
+
+    def test_reference_queue_budget_preflight(self):
+        image = "data:image/png;base64," + encoded_image()
+        for name in ("MAX_QUEUE_INPUT_PIXELS", "MAX_QUEUE_INPUT_BYTES"):
+            with patch("codex2api_image.images." + name, 1), patch("codex2api_image.cli.client_from_args") as connect:
+                code, _, _ = invoke(["job", "submit", "--prompt", "photo", "--image", image])
+                self.assertEqual(code, 1)
+                connect.assert_not_called()
+
+    def test_doctor_and_model_list_do_not_probe_generation(self):
+        models = {"data": [{"id": "gpt-image-2.6-sunburst"}, {"id": "chat"}, {"id": "gpt-image-2-4k"}]}
+        with patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                patch.object(self.client, "health", return_value=True), \
+                patch.object(self.client, "request_json", return_value=models) as calls:
+            code, out, _ = invoke(["doctor"])
+            self.assertEqual(code, 0)
+            data = json.loads(out)
+            self.assertEqual(data["image_models"], 2)
+            self.assertFalse(data["generation_verified"])
+            self.assertNotIn("test-only-key", out)
+            detail = json.loads(invoke(["models", "--details"])[1])["models"]
+            self.assertIn("max", detail[0]["qualities"])
+            self.assertNotIn("max", detail[1]["qualities"])
+            self.assertEqual(invoke(["models"])[1].splitlines(), ["gpt-image-2.6-sunburst", "chat", "gpt-image-2-4k"])
+            self.assertTrue(all(call.args[:2] == ("GET", "/models") for call in calls.call_args_list))
+
+    def test_sync_report_does_not_invent_image_model_or_quality(self):
+        reply = {"data": [{"b64_json": encoded_image()}], "model": "generic-response", "quality": "medium"}
+        with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                patch.object(self.client, "request_json", return_value=reply) as calls:
+            code, out, _ = invoke(["generate", "--prompt", "x", "--size", "1024x1024",
+                                   "--out", str(Path(tmp) / "out.png")])
+            report = json.loads(out)
+            self.assertEqual(code, 0)
+            self.assertIsNone(report["sent_model"])
+            self.assertIsNone(report["observations"][0]["image_model"])
+            self.assertEqual(report["response_model"], "generic-response")
+            self.assertEqual(report["requested_quality"], "max")
+            self.assertEqual(report["observations"][0]["quality"], "medium")
+            self.assertEqual(report["observations"][0]["quality_source"], "response")
+            self.assertEqual(report["quality_status"], "mismatch")
+            self.assertEqual(len(report["differences"]), 2)
+            self.assertEqual(calls.call_count, 1)
+
+    def test_wire_body_has_sunburst_max_without_fallback_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                patch.object(self.client, "_open", side_effect=TimeoutError("fixture")) as transport:
+            code, _, error = invoke(["auto", "--prompt", "portrait", "--out", str(Path(tmp) / "out.png")])
+            self.assertEqual(code, 1)
+            self.assertTrue(json.loads(error)["error"]["outcome_unknown"])
+            transport.assert_called_once()
+            request = transport.call_args.args[0]
+            self.assertTrue(request.full_url.endswith("/v1/images/generations"))
+            body = json.loads(request.data)
+            self.assertEqual((body["model"], body["quality"]), ("gpt-image-2.6-sunburst", "max"))
+
+    def test_quality_evidence_requires_every_image(self):
+        for levels, expected in ((["max", "max"], "matched"), (["max", None], "unreported"),
+                                 (["auto"], "unreported"), ([], "unreported"), (["medium", "max"], "mismatch")):
+            with self.subTest(levels=levels):
+                job = {"params_json": '{"quality":"max"}', "assets": [{"quality": level} for level in levels]}
+                report = {}
+                cli.record_observations(report, self.client, job, is_job=True)
+                self.assertEqual(report["quality_status"], expected)
+
+    def test_explicit_ack_requires_verified_save(self):
+        job = sample_job()
+        job["assets"][0]["delete_after_read"] = True
+        with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                patch.object(self.client, "request_json", side_effect=[{"job": job}, {}]) as calls:
+            code, out, _ = invoke(["job", "download", "9", "--out-dir", tmp, "--ack"])
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(out)["acknowledged"])
+            self.assertEqual(calls.call_args.args[:2], ("POST", "/images/jobs/9/ack"))
+        for flags in ([], ["--ack"], ["--delivery", "output"]):
+            with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                    patch.object(self.client, "request_json", return_value={"job": job}) as calls:
+                job["params_json"] = '{"size":"32x32"}'
+                self.assertEqual(invoke(["job", "download", "9", "--out-dir", tmp, *flags])[0], 1)
+                self.assertEqual(calls.call_count, 1)
+
+    def test_output_download_checks_asset_ids(self):
+        job = sample_job()
+        job["assets"] = [{"id": 123}]
+        for item_id in (123, 456):
+            reply = {"job_id": 9, "data": [{"id": item_id, "b64_json": encoded_image()}]}
+            with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), \
+                    patch.object(self.client, "request_json", side_effect=[{"job": job}, reply]) as calls:
+                code, _, _ = invoke(["job", "download", "9", "--out-dir", tmp, "--delivery", "output"])
+                self.assertEqual(code, 0 if item_id == 123 else 1)
+                self.assertEqual(calls.call_args.args[:2], ("GET", "/images/jobs/9/output"))
+                self.assertEqual(len(list(Path(tmp).iterdir())), int(item_id == 123))
+
     def test_job_dry_run_preserves_exact_canvas_and_count(self):
         code, stdout, _ = invoke(["job", "submit", "--prompt", "wallpaper", "--model", "gpt-image-2.5-flare", "--quality", "max",
                                  "--size", "1920x1080", "--n", "4", "--strict-size", "--upscale-fit", "pad", "--dry-run"])
@@ -389,7 +522,7 @@ class CLIBehaviorTests(unittest.TestCase):
                 job["id"] = 9 if payload["prompt"] == "first" else 10
             else:
                 job = sample_job()
-                job["id"] = int(path.rsplit("/", 1)[-1])
+                job["id"] = int(path.removesuffix("/result").rsplit("/", 1)[-1])
             return {"job": job}
         with tempfile.TemporaryDirectory() as tmp, patch("codex2api_image.cli.client_from_args", return_value=self.client), patch("codex2api_image.cli.read_jobs", return_value=rows), patch.object(self.client, "request_json", side_effect=reply) as request:
             code, stdout, stderr = invoke(["batch", "--input", "mock.json", "--out-dir", tmp, "--concurrency", "2", "--queue-timeout", "1", "--execution-timeout", "2", "--download-timeout", "3"])
